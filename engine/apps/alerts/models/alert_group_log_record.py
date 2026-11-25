@@ -169,7 +169,8 @@ class AlertGroupLogRecord(models.Model):
         ERROR_ESCALATION_TRIGGER_WEBHOOK_IS_DISABLED,
         ERROR_ESCALATION_DECLARE_INCIDENT_STEP_IS_NOT_ENABLED,
         ERROR_ESCALATION_INCIDENT_COULD_NOT_BE_DECLARED,
-    ) = range(22)
+        ERROR_ESCALATION_NOTIFY_SCHEDULES_QUEUE_NO_RECIPIENTS,
+    ) = range(23)
 
     type = models.IntegerField(choices=TYPE_CHOICES)
 
@@ -440,6 +441,18 @@ class AlertGroupLogRecord(models.Model):
                 tag = "schedule" if substitute_with_tag else False
                 schedule_text = self._make_log_line_link(None, schedule_name, html, for_slack, tag)
                 result += f'triggered step "Notify on-call from Schedule {schedule_text}{important_text}"'
+            elif escalation_policy_step in EscalationPolicy.SCHEDULES_QUEUE_STEPS:
+                schedule_name = (step_specific_info or {}).get("schedule_name", "")
+                schedule_name = f"'{schedule_name}'" if schedule_name else ""
+                important_text = (
+                    " (Important)" if escalation_policy_step == EscalationPolicy.STEP_NOTIFY_SCHEDULES_QUEUE_IMPORTANT else ""
+                )
+                tag = "schedule" if substitute_with_tag else False
+                schedule_text = self._make_log_line_link(None, schedule_name, html, for_slack, tag)
+                result += (
+                    f'triggered step "Notify on-call from Schedules one by one (round-robin)": '
+                    f"schedule {schedule_text}{important_text}"
+                )
             elif escalation_policy_step == EscalationPolicy.STEP_REPEAT_ESCALATION_N_TIMES:
                 result += "escalation started from the beginning"
             elif escalation_policy_step == EscalationPolicy.STEP_DECLARE_INCIDENT:
@@ -584,6 +597,14 @@ class AlertGroupLogRecord(models.Model):
                 result += 'skipped escalation step "Notify User" because no users are set'
             elif self.escalation_error_code == AlertGroupLogRecord.ERROR_ESCALATION_NOTIFY_QUEUE_NO_RECIPIENTS:
                 result += 'skipped escalation step "Notify User (next each time)" because no users are set'
+            elif (
+                self.escalation_error_code
+                == AlertGroupLogRecord.ERROR_ESCALATION_NOTIFY_SCHEDULES_QUEUE_NO_RECIPIENTS
+            ):
+                result += (
+                    'skipped escalation step "Notify on-call from Schedules one by one (round-robin)" '
+                    "because nobody is on call in any of its schedules"
+                )
             elif self.escalation_error_code == AlertGroupLogRecord.ERROR_ESCALATION_NOTIFY_MULTIPLE_NO_RECIPIENTS:
                 result += 'skipped escalation step "Notify multiple Users" because no users are set'
             elif self.escalation_error_code in [

@@ -17,6 +17,7 @@ from common.api_helpers.mixins import EagerLoadingMixin
 
 WAIT_DELAY = "wait_delay"
 NOTIFY_SCHEDULE = "notify_schedule"
+NOTIFY_SCHEDULES = "notify_schedules"
 NOTIFY_TO_USERS_QUEUE = "notify_to_users_queue"
 NOTIFY_GROUP = "notify_to_group"
 NOTIFY_TEAM_MEMBERS = "notify_to_team_members"
@@ -31,6 +32,7 @@ STEP_TYPE_TO_RELATED_FIELD_MAP = {
     EscalationPolicy.STEP_WAIT: [WAIT_DELAY],
     EscalationPolicy.STEP_NOTIFY_SCHEDULE: [NOTIFY_SCHEDULE],
     EscalationPolicy.STEP_NOTIFY_USERS_QUEUE: [NOTIFY_TO_USERS_QUEUE],
+    EscalationPolicy.STEP_NOTIFY_SCHEDULES_QUEUE: [NOTIFY_SCHEDULES],
     EscalationPolicy.STEP_NOTIFY_MULTIPLE_USERS: [NOTIFY_TO_USERS_QUEUE],
     EscalationPolicy.STEP_NOTIFY_GROUP: [NOTIFY_GROUP],
     EscalationPolicy.STEP_NOTIFY_TEAM_MEMBERS: [NOTIFY_TEAM_MEMBERS],
@@ -67,6 +69,11 @@ class EscalationPolicySerializer(EagerLoadingMixin, serializers.ModelSerializer)
         required=False,
         allow_null=True,
     )
+    notify_schedules = OrganizationFilteredPrimaryKeyRelatedField(
+        queryset=OnCallSchedule.objects,
+        many=True,
+        required=False,
+    )
     notify_to_team_members = OrganizationFilteredPrimaryKeyRelatedField(
         queryset=Team.objects,
         required=False,
@@ -101,6 +108,7 @@ class EscalationPolicySerializer(EagerLoadingMixin, serializers.ModelSerializer)
             "slack_integration_required",
             "custom_webhook",
             "notify_schedule",
+            "notify_schedules",
             "notify_to_group",
             "notify_to_team_members",
             "severity",
@@ -114,12 +122,13 @@ class EscalationPolicySerializer(EagerLoadingMixin, serializers.ModelSerializer)
         "notify_to_team_members",
         "custom_webhook",
     ]
-    PREFETCH_RELATED = ["notify_to_users_queue"]
+    PREFETCH_RELATED = ["notify_to_users_queue", "notify_schedules"]
 
     def validate(self, data):
         fields_to_check = [
             WAIT_DELAY,
             NOTIFY_SCHEDULE,
+            NOTIFY_SCHEDULES,
             NOTIFY_TO_USERS_QUEUE,
             NOTIFY_TEAM_MEMBERS,
             NOTIFY_GROUP,
@@ -142,7 +151,7 @@ class EscalationPolicySerializer(EagerLoadingMixin, serializers.ModelSerializer)
             fields_to_check.remove(f)
 
         for field in fields_to_check:
-            if field == NOTIFY_TO_USERS_QUEUE:
+            if field in (NOTIFY_TO_USERS_QUEUE, NOTIFY_SCHEDULES):
                 # notify_to_users queue is m-to-m relation so we use empty list instead of None
                 if len(data.get(field, [])) != 0:
                     raise serializers.ValidationError(f"Invalid combination if step {step} and {field}")
@@ -214,6 +223,7 @@ class EscalationPolicyUpdateSerializer(EscalationPolicySerializer):
         fields_to_set_none = [
             WAIT_DELAY,
             NOTIFY_SCHEDULE,
+            NOTIFY_SCHEDULES,
             NOTIFY_TO_USERS_QUEUE,
             NOTIFY_GROUP,
             NOTIFY_TEAM_MEMBERS,
@@ -229,10 +239,12 @@ class EscalationPolicyUpdateSerializer(EscalationPolicySerializer):
             fields_to_set_none.remove(f)
 
         for f in fields_to_set_none:
-            if f == NOTIFY_TO_USERS_QUEUE:
-                # notify_to_users queue is m-to-m relation so we use empty list instead of None
+            if f in (NOTIFY_TO_USERS_QUEUE, NOTIFY_SCHEDULES):
+                # m-to-m relations use an empty list instead of None
                 validated_data[f] = []
             else:
                 validated_data[f] = None
+        if step not in EscalationPolicy.SCHEDULES_QUEUE_STEPS:
+            validated_data["last_notified_schedule"] = None
 
         return validated_data

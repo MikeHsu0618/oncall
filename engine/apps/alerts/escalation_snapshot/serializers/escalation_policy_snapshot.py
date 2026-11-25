@@ -63,6 +63,15 @@ class EscalationPolicySnapshotSerializer(serializers.ModelSerializer):
     num_minutes_in_window = serializers.IntegerField(allow_null=True, default=None)
     pause_escalation = serializers.BooleanField(default=False)
     last_notified_user = PrimaryKeyRelatedFieldWithNoneValue(allow_null=True, queryset=User.objects)
+    # Defaults keep snapshots taken before the schedules round-robin step readable.
+    notify_schedules = ManyRelatedFieldWithNoneCleanup(
+        child_relation=PrimaryKeyRelatedFieldWithNoneValue(allow_null=True, queryset=OnCallSchedule.objects),
+        required=False,
+        default=list,
+    )
+    last_notified_schedule = PrimaryKeyRelatedFieldWithNoneValue(
+        allow_null=True, queryset=OnCallSchedule.objects, required=False, default=None
+    )
 
     class Meta:
         model = EscalationPolicy
@@ -80,6 +89,8 @@ class EscalationPolicySnapshotSerializer(serializers.ModelSerializer):
             "severity",
             "custom_webhook",
             "notify_schedule",
+            "notify_schedules",
+            "last_notified_schedule",
             "notify_to_group",
             "notify_to_team_members",
             "escalation_counter",

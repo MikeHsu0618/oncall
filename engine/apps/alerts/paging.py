@@ -1,4 +1,6 @@
+import logging
 import typing
+from dataclasses import dataclass, field
 from functools import partial
 from uuid import uuid4
 
@@ -13,12 +15,19 @@ from apps.alerts.models import (
     UserHasNotification,
 )
 from apps.alerts.tasks.notify_user import notify_user_task
-from apps.schedules.ical_utils import get_cached_oncall_users_for_multiple_schedules
+from apps.labels.utils import is_labels_feature_enabled
+from apps.schedules.ical_utils import (
+    get_cached_oncall_users_for_multiple_schedules,
+    get_oncall_users_for_multiple_schedules,
+)
 from apps.schedules.models import OnCallSchedule
 from apps.user_management.models import Organization, Team, User
 from common.utils import escape_html
 
+logger = logging.getLogger(__name__)
+
 UserNotifications = list[tuple[User, bool]]
+DirectPagingLabels = dict[str, str]
 
 
 class DirectPagingAlertGroupResolvedError(Exception):
@@ -140,6 +149,7 @@ def direct_paging(
     users: UserNotifications | None = None,
     alert_group: AlertGroup | None = None,
     notification_enqueue: typing.Callable | None = None,
+    labels: DirectPagingLabels | None = None,
 ) -> AlertGroup | None:
     """Trigger escalation targeting given team/users.
 
@@ -180,6 +190,8 @@ def direct_paging(
                 grafana_incident_id,
                 from_user,
             )
+            if labels:
+                _save_direct_paging_labels(alert_group, organization, labels)
 
         notifications = [(user, important, False) for user, important in users]
         if team is not None and not alert_group.escalation_chain_exists:
@@ -220,6 +232,116 @@ def direct_paging(
                 )
 
     return alert_group
+
+
+def _save_direct_paging_labels(alert_group: AlertGroup, organization: Organization, labels: DirectPagingLabels) -> None:
+    """Attach the caller's labels (for example the paged service) to a new alert group, by name."""
+    from apps.labels.alert_group_labels import MAX_LABELS_PER_ALERT_GROUP
+    from apps.labels.models import AlertGroupAssociatedLabel
+
+    if not is_labels_feature_enabled(organization):
+        return
+    existing = set(alert_group.labels.values_list("key_name", flat=True))
+    room = max(MAX_LABELS_PER_ALERT_GROUP - len(existing), 0)
+    new_labels = sorted((key, value) for key, value in labels.items() if key not in existing)[:room]
+    AlertGroupAssociatedLabel.objects.bulk_create(
+        [
+            AlertGroupAssociatedLabel(
+                alert_group=alert_group, organization=organization, key_name=key, value_name=value
+            )
+            for key, value in new_labels
+        ],
+        ignore_conflicts=True,
+    )
+
+
+class ScheduleResolutionError(Exception):
+    """The on-call users of the selected schedules could not be resolved; nothing was paged."""
+
+
+class NoScheduleCoverageError(Exception):
+    """Nobody is on call in any selected schedule; nothing was paged."""
+
+    def __init__(self, uncovered: list[OnCallSchedule], unresolved: list[str]):
+        super().__init__("Nobody is on call for the selected schedules")
+        self.uncovered = uncovered
+        self.unresolved = unresolved
+
+
+@dataclass
+class SchedulePagingResult:
+    alert_group: AlertGroup
+    uncovered: list[OnCallSchedule]
+    unresolved: list[str]
+    targeted: int
+    queued: int
+    failed: int
+    warnings: list[str] = field(default_factory=list)
+
+
+def resolve_schedules(organization: Organization, schedule_ids: list[str]) -> tuple[list[OnCallSchedule], list[str]]:
+    """Organization schedules for the given public ids, in request order, and the ids that did not resolve."""
+    found = {
+        schedule.public_primary_key: schedule
+        for schedule in OnCallSchedule.objects.filter(organization=organization, public_primary_key__in=schedule_ids)
+    }
+    ordered_ids = list(dict.fromkeys(schedule_ids))
+    return [found[pk] for pk in ordered_ids if pk in found], [pk for pk in ordered_ids if pk not in found]
+
+
+def page_schedules(
+    organization: Organization,
+    from_user: User,
+    schedule_ids: list[str],
+    important: bool,
+    message: str | None,
+    title: str | None = None,
+    source_url: str | None = None,
+    labels: DirectPagingLabels | None = None,
+) -> SchedulePagingResult:
+    """Page everyone currently on call in the selected schedules, each person once.
+
+    Nothing is created when the schedules cannot be resolved or nobody is on call. Notifications are
+    queued after the alert group commits and counted, so a broker failure is reported, not hidden.
+    """
+    schedules, unresolved = resolve_schedules(organization, schedule_ids)
+    try:
+        oncall = get_oncall_users_for_multiple_schedules(schedules)
+    except Exception:
+        logger.exception("page_schedules: could not resolve on-call users for %s", schedule_ids)
+        raise ScheduleResolutionError
+    uncovered = [schedule for schedule in schedules if not oncall.get(schedule)]
+    responders: dict[int, User] = {}
+    for schedule in schedules:
+        for user in oncall.get(schedule, []):
+            responders.setdefault(user.pk, user)
+    if not responders:
+        raise NoScheduleCoverageError(uncovered, unresolved)
+
+    intents: list[tuple[User, AlertGroup, bool]] = []
+    alert_group = direct_paging(
+        organization=organization,
+        from_user=from_user,
+        message=message,
+        title=title,
+        source_url=source_url,
+        users=[(user, important) for user in responders.values()],
+        labels=labels,
+        notification_enqueue=lambda user, group, is_important: intents.append((user, group, is_important)),
+    )
+    queued = failed = 0
+    for user, group, is_important in intents:
+        try:
+            notify_user_task.apply_async(
+                (user.pk, group.pk),
+                {"important": is_important, "notify_even_acknowledged": True, "notify_anyway": True},
+            )
+            queued += 1
+        except Exception:
+            logger.exception("page_schedules: could not queue the notification for user %s", user.pk)
+            failed += 1
+    warnings = ["Some notifications could not be queued."] if failed and queued else []
+    return SchedulePagingResult(alert_group, uncovered, unresolved, len(intents), queued, failed, warnings)
 
 
 def unpage_user(alert_group: AlertGroup, user: User, from_user: User) -> None:

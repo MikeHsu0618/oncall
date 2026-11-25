@@ -9,7 +9,7 @@ from django.utils import timezone
 from apps.alerts.constants import NEXT_ESCALATION_DELAY
 from apps.alerts.escalation_snapshot.utils import eta_for_escalation_step_notify_if_time
 from apps.alerts.models.alert_group_log_record import AlertGroupLogRecord
-from apps.alerts.models.escalation_policy import EscalationPolicy
+from apps.alerts.models.escalation_policy import EscalationPolicy, next_covered_schedule, sort_schedules_queue
 from apps.alerts.tasks import (
     custom_webhook_result,
     declare_incident,
@@ -43,6 +43,8 @@ class EscalationPolicySnapshot:
         "num_minutes_in_window",
         "custom_webhook",
         "notify_schedule",
+        "notify_schedules",
+        "last_notified_schedule",
         "notify_to_group",
         "notify_to_team_members",
         "severity",
@@ -78,6 +80,8 @@ class EscalationPolicySnapshot:
         pause_escalation: bool,
         notify_to_team_members: typing.Optional["Team"] = None,
         severity: typing.Optional[str] = None,
+        notify_schedules: typing.Optional[typing.Sequence["OnCallSchedule"]] = None,
+        last_notified_schedule: typing.Optional["OnCallSchedule"] = None,
     ):
         self.id = id
         self.order = order
@@ -91,6 +95,8 @@ class EscalationPolicySnapshot:
         self.num_minutes_in_window = num_minutes_in_window
         self.custom_webhook = custom_webhook
         self.notify_schedule = notify_schedule
+        self.notify_schedules = list(notify_schedules or [])
+        self.last_notified_schedule = last_notified_schedule
         self.notify_to_group = notify_to_group
         self.notify_to_team_members = notify_to_team_members
         self.severity = severity
@@ -123,6 +129,15 @@ class EscalationPolicySnapshot:
         next_user = users_queue[(last_user_index + 1) % len(users_queue)]
         return next_user
 
+    @property
+    def sorted_schedules_queue(self) -> typing.List["OnCallSchedule"]:
+        return sort_schedules_queue(self.notify_schedules)
+
+    def next_covered_schedule(
+        self, events_datetime: typing.Optional[datetime.datetime] = None
+    ) -> typing.Tuple[typing.Optional["OnCallSchedule"], typing.List["User"]]:
+        return next_covered_schedule(self.sorted_schedules_queue, self.last_notified_schedule, events_datetime)
+
     def execute(self, alert_group: "AlertGroup", reason: str) -> StepExecutionResultData:
         action_map: typing.Dict[typing.Optional[int], EscalationPolicySnapshot.StepExecutionFunc] = {
             EscalationPolicy.STEP_WAIT: self._escalation_step_wait,
@@ -138,6 +153,8 @@ class EscalationPolicySnapshot:
             EscalationPolicy.STEP_TRIGGER_CUSTOM_WEBHOOK: self._escalation_step_trigger_custom_webhook,
             EscalationPolicy.STEP_NOTIFY_USERS_QUEUE: self._escalation_step_notify_users_queue,
             EscalationPolicy.STEP_NOTIFY_USERS_QUEUE_IMPORTANT: self._escalation_step_notify_users_queue,
+            EscalationPolicy.STEP_NOTIFY_SCHEDULES_QUEUE: self._escalation_step_notify_schedules_queue,
+            EscalationPolicy.STEP_NOTIFY_SCHEDULES_QUEUE_IMPORTANT: self._escalation_step_notify_schedules_queue,
             EscalationPolicy.STEP_NOTIFY_IF_TIME: self._escalation_step_notify_if_time,
             EscalationPolicy.STEP_NOTIFY_IF_NUM_ALERTS_IN_TIME_WINDOW: self._escalation_step_notify_if_num_alerts_in_time_window,
             EscalationPolicy.STEP_NOTIFY_MULTIPLE_USERS: self._escalation_step_notify_multiple_users,
@@ -223,6 +240,74 @@ class EscalationPolicySnapshot:
                 escalation_policy_step=self.step,
             )
         log_record.save()
+        self._execute_tasks(tasks)
+
+    def _escalation_step_notify_schedules_queue(self, alert_group: "AlertGroup", reason: str) -> None:
+        """Notify everyone on call in the next schedule with someone on call, then move the cursor to it."""
+        tasks = []
+        escalation_policy = self.escalation_policy
+        important = self.step == EscalationPolicy.STEP_NOTIFY_SCHEDULES_QUEUE_IMPORTANT
+        self.notify_to_users_queue = []
+
+        if not self.notify_schedules:
+            log_record = AlertGroupLogRecord(
+                type=AlertGroupLogRecord.TYPE_ESCALATION_FAILED,
+                alert_group=alert_group,
+                escalation_policy=escalation_policy,
+                escalation_error_code=AlertGroupLogRecord.ERROR_ESCALATION_SCHEDULE_DOES_NOT_SELECTED,
+                escalation_policy_step=self.step,
+            )
+            log_record.save()
+            return
+
+        # The cursor is shared by every alert group of the policy: read and move it under a row lock, not from
+        # this (possibly older) snapshot, so concurrent alert groups go to different schedules.
+        with transaction.atomic():
+            locked_policy = EscalationPolicy.objects.select_for_update().filter(pk=self.id).first()
+            if locked_policy is not None:
+                self.last_notified_schedule = locked_policy.last_notified_schedule
+            schedule, users = self.next_covered_schedule()
+            if schedule is not None:
+                self.last_notified_schedule = schedule
+                if locked_policy is not None:
+                    locked_policy.last_notified_schedule = schedule
+                    locked_policy.save(update_fields=["last_notified_schedule"])
+
+        if schedule is None:
+            AlertGroupLogRecord(
+                type=AlertGroupLogRecord.TYPE_ESCALATION_FAILED,
+                alert_group=alert_group,
+                reason=reason,
+                escalation_policy=escalation_policy,
+                escalation_error_code=AlertGroupLogRecord.ERROR_ESCALATION_NOTIFY_SCHEDULES_QUEUE_NO_RECIPIENTS,
+                escalation_policy_step=self.step,
+            ).save()
+            return
+        self.notify_to_users_queue = users
+
+        AlertGroupLogRecord(
+            type=AlertGroupLogRecord.TYPE_ESCALATION_TRIGGERED,
+            alert_group=alert_group,
+            reason=reason,
+            escalation_policy=escalation_policy,
+            escalation_policy_step=self.step,
+            step_specific_info={"schedule_name": schedule.name},
+        ).save()
+        user_reason = "user is on duty by schedule ({}) defined in iCal".format(schedule.name)
+        for user in users:
+            tasks.append(
+                notify_user_task.signature(
+                    (user.pk, alert_group.pk), {"reason": user_reason, "important": important}, immutable=True
+                )
+            )
+            AlertGroupLogRecord(
+                type=AlertGroupLogRecord.TYPE_ESCALATION_TRIGGERED,
+                author=user,
+                alert_group=alert_group,
+                reason=user_reason,
+                escalation_policy=escalation_policy,
+                escalation_policy_step=self.step,
+            ).save()
         self._execute_tasks(tasks)
 
     def _escalation_step_notify_multiple_users(self, alert_group: "AlertGroup", reason: str) -> None:

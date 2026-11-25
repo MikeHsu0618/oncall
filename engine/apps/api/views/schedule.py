@@ -23,6 +23,7 @@ from rest_framework.views import Response
 from rest_framework.viewsets import ModelViewSet
 
 from apps.alerts.models import EscalationChain, EscalationPolicy
+from apps.alerts.paging import resolve_schedules
 from apps.api.permissions import RBACPermission, user_is_authorized
 from apps.api.serializers.schedule_base import ScheduleFastSerializer
 from apps.api.serializers.schedule_polymorphic import (
@@ -140,6 +141,8 @@ class ScheduleView(
         "reload_ical": [RBACPermission.Permissions.SCHEDULES_WRITE],
         "export_token": [RBACPermission.Permissions.SCHEDULES_EXPORT],
         "filters": [RBACPermission.Permissions.SCHEDULES_READ],
+        # Schedule read or direct paging; checked in the action (RBACPermission requires all listed permissions).
+        "coverage": [],
     }
 
     filter_backends = [SearchFilter, filters.DjangoFilterBackend]
@@ -517,6 +520,53 @@ class ScheduleView(
                     is_oncall = True
         result = {"schedules": schedules_events, "is_oncall": is_oncall}
         return Response(result, status=status.HTTP_200_OK)
+
+    @action(detail=False, methods=["post"])
+    def coverage(self, request):
+        """Who is on call now in each requested schedule (IRM 0.136.0 service on-call).
+
+        `users` is null when the caller may page the schedule but not read it: without schedule read
+        permission, or for a schedule of a team the caller cannot see. `has_coverage` is always given.
+        """
+        can_read = user_is_authorized(request.user, [RBACPermission.Permissions.SCHEDULES_READ])
+        if not can_read and not user_is_authorized(
+            request.user, [RBACPermission.Permissions.ALERT_GROUPS_DIRECT_PAGING]
+        ):
+            return Response(status=status.HTTP_403_FORBIDDEN)
+        schedule_ids = request.data.get("schedule_ids") if isinstance(request.data, dict) else None
+        if (
+            not isinstance(schedule_ids, list)
+            or not schedule_ids
+            or not all(isinstance(pk, str) and pk for pk in schedule_ids)
+        ):
+            raise BadRequest(detail={"schedule_ids": "A non-empty list of schedule ids is required"})
+
+        organization = request.auth.organization
+        schedules, _ = resolve_schedules(organization, schedule_ids)
+        visible = set()
+        if can_read:
+            visible = set(
+                OnCallSchedule.objects.filter(pk__in=[schedule.pk for schedule in schedules])
+                .filter(*self.available_teams_lookup_args)
+                .values_list("pk", flat=True)
+            )
+        oncall = get_oncall_users_for_multiple_schedules(schedules)
+        result = []
+        for schedule in schedules:
+            users = oncall.get(schedule, [])
+            result.append(
+                {
+                    "id": schedule.public_primary_key,
+                    "name": schedule.name,
+                    "users": (
+                        [{**user.short(organization), "timezone": user.timezone} for user in users]
+                        if schedule.pk in visible
+                        else None
+                    ),
+                    "has_coverage": len(users) > 0,
+                }
+            )
+        return Response(result)
 
     @action(detail=False, methods=["get"])
     def type_options(self, request):

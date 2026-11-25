@@ -143,6 +143,9 @@ def _extract_users_from_escalation_snapshot(escalation_snapshot):
             ]:
                 if policy_snapshot.notify_to_users_queue:
                     users.append(_serialize_event_user(policy_snapshot.next_user_in_sorted_queue))
+            elif policy_snapshot.step in EscalationPolicy.SCHEDULES_QUEUE_STEPS:
+                for user in policy_snapshot.next_covered_schedule()[1]:
+                    users.append(_serialize_event_user(user))
             elif policy_snapshot.step in [
                 EscalationPolicy.STEP_NOTIFY_SCHEDULE,
                 EscalationPolicy.STEP_NOTIFY_SCHEDULE_IMPORTANT,

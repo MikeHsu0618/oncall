@@ -189,6 +189,8 @@ def _preview_users(alert_group: AlertGroup, policies: Iterable[object]):
             EscalationPolicy.STEP_NOTIFY_MULTIPLE_USERS_IMPORTANT,
         ):
             users.extend(policy.notify_to_users_queue or [])
+        elif policy.step in EscalationPolicy.SCHEDULES_QUEUE_STEPS:
+            users.extend(policy.next_covered_schedule()[1])
         elif policy.step in (
             EscalationPolicy.STEP_NOTIFY_SCHEDULE,
             EscalationPolicy.STEP_NOTIFY_SCHEDULE_IMPORTANT,

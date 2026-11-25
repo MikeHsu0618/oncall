@@ -149,6 +149,9 @@ class EscalationPolicyView(
     @action(detail=False, methods=["get"])
     def escalation_options(self, request):
         grafana_declare_incident_enabled = is_declare_incident_step_enabled(organization=self.request.auth.organization)
+        supports_schedules_round_robin = (
+            request.headers.get(EscalationPolicy.SCHEDULES_ROUND_ROBIN_SUPPORT_HEADER, "").lower() == "true"
+        )
         choices = []
         for step in EscalationPolicy.INTERNAL_API_STEPS:
             verbal = EscalationPolicy.INTERNAL_API_STEPS_TO_VERBAL_MAP[step]
@@ -160,6 +163,9 @@ class EscalationPolicyView(
                 continue
 
             if step == EscalationPolicy.STEP_DECLARE_INCIDENT and not grafana_declare_incident_enabled:
+                continue
+
+            if step in EscalationPolicy.STEPS_REQUIRING_SCHEDULES_ROUND_ROBIN_SUPPORT and not supports_schedules_round_robin:
                 continue
 
             choices.append(

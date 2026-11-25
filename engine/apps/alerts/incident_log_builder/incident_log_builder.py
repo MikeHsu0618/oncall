@@ -615,6 +615,35 @@ class IncidentLogBuilder:
                 for timedelta, plan in notification_plan.items():
                     escalation_plan.setdefault(timedelta, []).extend(plan)
 
+        elif escalation_policy_snapshot.step in EscalationPolicy.SCHEDULES_QUEUE_STEPS:
+            important = escalation_policy_snapshot.step == EscalationPolicy.STEP_NOTIFY_SCHEDULES_QUEUE_IMPORTANT
+            round_robin_users: UsersToNotify = []
+            if future_step:
+                important_text = " (Important)" if important else ""
+                schedule, round_robin_users = escalation_policy_snapshot.next_covered_schedule(
+                    timezone.now() + esc_timedelta
+                )
+                if schedule is not None:
+                    plan_line = (
+                        f"escalation step \"Notify on-call from Schedules one by one\": schedule "
+                        f"'{schedule.name}'{important_text}"
+                    )
+                else:
+                    plan_line = (
+                        f'escalation step "{escalation_policy_snapshot.step_display}", but nobody is on call in '
+                        f"any of its schedules. Skipping"
+                    )
+                escalation_plan.setdefault(timedelta, []).append({"plan_lines": [plan_line]})
+            else:
+                round_robin_users = escalation_policy_snapshot.notify_to_users_queue
+
+            for user_to_notify in round_robin_users:
+                notification_plan = self._get_notification_plan_for_user(
+                    user_to_notify, for_slack=for_slack, important=important, future_step=future_step
+                )
+                for timedelta, plan in notification_plan.items():
+                    escalation_plan.setdefault(timedelta, []).extend(plan)
+
         elif escalation_policy_snapshot.step in [
             EscalationPolicy.STEP_NOTIFY_SCHEDULE,
             EscalationPolicy.STEP_NOTIFY_SCHEDULE_IMPORTANT,

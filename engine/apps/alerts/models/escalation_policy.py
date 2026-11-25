@@ -22,6 +22,33 @@ def generate_public_primary_key_for_escalation_policy():
     return new_public_primary_key
 
 
+def sort_schedules_queue(schedules):
+    """Schedules of a round-robin step in the order it uses them: alphabetical, ties by creation."""
+    return sorted(schedules, key=lambda schedule: ((schedule.name or "").lower(), schedule.pk))
+
+
+def next_covered_schedule(sorted_schedules, last_notified_schedule, events_datetime=None):
+    """The schedule after `last_notified_schedule` with someone on call, and those users.
+
+    Schedules with nobody on call (or whose iCal cannot be read) are skipped. Returns `(None, [])`
+    when no schedule has anyone on call.
+    """
+    from apps.schedules.ical_utils import list_users_to_notify_from_ical
+
+    if not sorted_schedules:
+        return None, []
+    try:
+        start = sorted_schedules.index(last_notified_schedule) + 1
+    except ValueError:
+        start = 0
+    for offset in range(len(sorted_schedules)):
+        schedule = sorted_schedules[(start + offset) % len(sorted_schedules)]
+        users = list_users_to_notify_from_ical(schedule, events_datetime)
+        if users:
+            return schedule, list(users)
+    return None, []
+
+
 class EscalationPolicy(OrderedModel):
     order_with_respect_to = ["escalation_chain_id"]
 
@@ -49,7 +76,9 @@ class EscalationPolicy(OrderedModel):
         STEP_NOTIFY_TEAM_MEMBERS_IMPORTANT,
         STEP_DECLARE_INCIDENT,
         STEP_NOTIFY_USERS_QUEUE_IMPORTANT,
-    ) = range(21)
+        STEP_NOTIFY_SCHEDULES_QUEUE,
+        STEP_NOTIFY_SCHEDULES_QUEUE_IMPORTANT,
+    ) = range(23)
 
     # Must be the same order as previous
     STEP_CHOICES = (
@@ -74,6 +103,8 @@ class EscalationPolicy(OrderedModel):
         (STEP_NOTIFY_TEAM_MEMBERS_IMPORTANT, "Notify all users in a Team (Important)"),
         (STEP_DECLARE_INCIDENT, "Declare Incident"),
         (STEP_NOTIFY_USERS_QUEUE_IMPORTANT, "Notify User (next each time) (Important)"),
+        (STEP_NOTIFY_SCHEDULES_QUEUE, "Notify on-call from Schedules (next each time)"),
+        (STEP_NOTIFY_SCHEDULES_QUEUE_IMPORTANT, "Notify on-call from Schedules (next each time) (Important)"),
     )
 
     # Ordered step choices available for internal api.
@@ -91,11 +122,16 @@ class EscalationPolicy(OrderedModel):
         # Other
         STEP_TRIGGER_CUSTOM_WEBHOOK,
         STEP_NOTIFY_USERS_QUEUE,
+        STEP_NOTIFY_SCHEDULES_QUEUE,
         STEP_NOTIFY_IF_TIME,
         STEP_NOTIFY_IF_NUM_ALERTS_IN_TIME_WINDOW,
         STEP_REPEAT_ESCALATION_N_TIMES,
         STEP_DECLARE_INCIDENT,
     ]
+    # Offered by escalation_options only to clients that send this header: older plugins cannot render the
+    # step's {{schedules}} placeholder.
+    STEPS_REQUIRING_SCHEDULES_ROUND_ROBIN_SUPPORT = {STEP_NOTIFY_SCHEDULES_QUEUE}
+    SCHEDULES_ROUND_ROBIN_SUPPORT_HEADER = "X-IRM-Supports-Schedules-Round-Robin"
     # Steps can be stored in db while interacting with internal api
     # Includes important versions of default steps
     INTERNAL_DB_STEPS = [
@@ -117,6 +153,8 @@ class EscalationPolicy(OrderedModel):
         STEP_REPEAT_ESCALATION_N_TIMES,
         STEP_DECLARE_INCIDENT,
         STEP_NOTIFY_USERS_QUEUE_IMPORTANT,
+        STEP_NOTIFY_SCHEDULES_QUEUE,
+        STEP_NOTIFY_SCHEDULES_QUEUE_IMPORTANT,
     ]
 
     # Maps internal api's steps choices to their verbal. First string in tuple is display name for existent step.
@@ -148,6 +186,10 @@ class EscalationPolicy(OrderedModel):
         STEP_NOTIFY_USERS_QUEUE: (
             "Round robin {{importance}} notification for {{users}}",
             "Notify users one by one (round-robin)",
+        ),
+        STEP_NOTIFY_SCHEDULES_QUEUE: (
+            "Round robin {{importance}} notification for on-call users from schedules {{schedules}}",
+            "Notify on-call users from multiple schedules one by one (round-robin)",
         ),
         STEP_NOTIFY_IF_TIME: (
             "Continue escalation if current UTC time is in {{timerange}}",
@@ -183,6 +225,7 @@ class EscalationPolicy(OrderedModel):
         STEP_NOTIFY_MULTIPLE_USERS: STEP_NOTIFY_MULTIPLE_USERS_IMPORTANT,
         STEP_NOTIFY_TEAM_MEMBERS: STEP_NOTIFY_TEAM_MEMBERS_IMPORTANT,
         STEP_NOTIFY_USERS_QUEUE: STEP_NOTIFY_USERS_QUEUE_IMPORTANT,
+        STEP_NOTIFY_SCHEDULES_QUEUE: STEP_NOTIFY_SCHEDULES_QUEUE_IMPORTANT,
     }
     IMPORTANT_TO_DEFAULT_STEP_MAPPING = {
         STEP_NOTIFY_GROUP_IMPORTANT: STEP_NOTIFY_GROUP,
@@ -190,6 +233,7 @@ class EscalationPolicy(OrderedModel):
         STEP_NOTIFY_MULTIPLE_USERS_IMPORTANT: STEP_NOTIFY_MULTIPLE_USERS,
         STEP_NOTIFY_TEAM_MEMBERS_IMPORTANT: STEP_NOTIFY_TEAM_MEMBERS,
         STEP_NOTIFY_USERS_QUEUE_IMPORTANT: STEP_NOTIFY_USERS_QUEUE,
+        STEP_NOTIFY_SCHEDULES_QUEUE_IMPORTANT: STEP_NOTIFY_SCHEDULES_QUEUE,
     }
 
     # Default steps are just usual version of important steps. E.g. notify group - notify group important
@@ -199,6 +243,7 @@ class EscalationPolicy(OrderedModel):
         STEP_NOTIFY_MULTIPLE_USERS,
         STEP_NOTIFY_TEAM_MEMBERS,
         STEP_NOTIFY_USERS_QUEUE,
+        STEP_NOTIFY_SCHEDULES_QUEUE,
     }
 
     IMPORTANT_STEPS_SET = {
@@ -207,7 +252,10 @@ class EscalationPolicy(OrderedModel):
         STEP_NOTIFY_MULTIPLE_USERS_IMPORTANT,
         STEP_NOTIFY_TEAM_MEMBERS_IMPORTANT,
         STEP_NOTIFY_USERS_QUEUE_IMPORTANT,
+        STEP_NOTIFY_SCHEDULES_QUEUE_IMPORTANT,
     }
+
+    SCHEDULES_QUEUE_STEPS = {STEP_NOTIFY_SCHEDULES_QUEUE, STEP_NOTIFY_SCHEDULES_QUEUE_IMPORTANT}
 
     SLACK_INTEGRATION_REQUIRED_STEPS = [
         STEP_NOTIFY_GROUP,
@@ -301,6 +349,20 @@ class EscalationPolicy(OrderedModel):
         default=None,
     )
 
+    # Schedules round-robin step: everyone on call in the next schedule (alphabetical, nobody on call skipped).
+    notify_schedules = models.ManyToManyField(
+        "schedules.OnCallSchedule",
+        related_name="escalation_policy_schedule_queues",
+        blank=True,
+    )
+    last_notified_schedule = models.ForeignKey(
+        "schedules.OnCallSchedule",
+        on_delete=models.SET_NULL,
+        related_name="last_notified_in_escalation_policies",
+        null=True,
+        default=None,
+    )
+
     custom_webhook = models.ForeignKey(
         "webhooks.Webhook",
         on_delete=models.CASCADE,
@@ -367,6 +429,13 @@ class EscalationPolicy(OrderedModel):
         return sorted(self.notify_to_users_queue.all(), key=lambda user: (user.username or "", user.pk))
 
     @property
+    def sorted_schedules_queue(self):
+        return sort_schedules_queue(self.notify_schedules.all())
+
+    def next_covered_schedule(self, events_datetime=None):
+        return next_covered_schedule(self.sorted_schedules_queue, self.last_notified_schedule, events_datetime)
+
+    @property
     def slack_integration_required(self) -> bool:
         if self.step in self.SLACK_INTEGRATION_REQUIRED_STEPS:
             return True
@@ -412,6 +481,10 @@ class EscalationPolicy(OrderedModel):
             if self.notify_to_team_members:
                 result["team"] = self.notify_to_team_members.name
                 result["team_id"] = self.notify_to_team_members.public_primary_key
+        elif self.step in EscalationPolicy.SCHEDULES_QUEUE_STEPS:
+            schedules = self.sorted_schedules_queue
+            result["on-call_schedules"] = [schedule.insight_logs_verbal for schedule in schedules]
+            result["on-call_schedule_ids"] = [schedule.public_primary_key for schedule in schedules]
         elif self.step in [EscalationPolicy.STEP_NOTIFY_SCHEDULE, EscalationPolicy.STEP_NOTIFY_SCHEDULE_IMPORTANT]:
             if self.notify_schedule:
                 result["on-call_schedule"] = self.notify_schedule.insight_logs_verbal

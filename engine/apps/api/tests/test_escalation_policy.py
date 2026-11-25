@@ -840,6 +840,7 @@ def test_escalation_policy_switch_importance(
         "slack_integration_required": escalation_policy.slack_integration_required,
         "custom_webhook": None,
         "notify_schedule": None,
+        "notify_schedules": [],
         "notify_to_group": None,
         "notify_to_team_members": None,
         "severity": None,
